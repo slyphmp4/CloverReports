@@ -319,7 +319,7 @@ Generated paths are restricted to the CloverReports data directory rather than a
 
 ## Build and release integrity
 
-The project uses Gradle dependency verification, reproducible archive ordering and additional checks around the shaded JAR.
+Install a JDK 25 before building. The Gradle 9.9.4 wrapper verifies the distribution checksum. The build uses strict dependency verification and reproducible archive ordering.
 
 Linux / macOS:
 
@@ -346,7 +346,17 @@ gh attestation verify CloverReports-*.jar --repo slyphmp4/CloverReports
 
 ## Project notes
 
-CloverReports 1.5.0 builds one JAR against the minimum Paper 26.2 API on Java 25. CI is configured to compile/test against Paper 26.3 build 277 and 26.4 build 71 (alpha) and start the same JAR on Paper 26.2–26.4 and Fabric with Cardboard 26.2.27, 26.3.1 and 26.4.1. Startup smoke tests verify configuration and SQLite initialization; GUI, player actions and shared MySQL still require staging verification. Back up the data directory and database before upgrading; existing configuration and schema are retained.
+CloverReports 1.5.0 builds a single JAR against Paper API 26.2 build 117. Use `-PpaperApiVersion=...` with the `test` task for compatibility checks. Packaging requires the baseline API.
+
+| Minecraft | Paper server | Fabric with Cardboard |
+| --- | --- | --- |
+| 26.2 | 135 (stable) | 26.2.27 |
+| 26.3 | 277 (stable) | 26.3.1 |
+| 26.4 | 71 (alpha) | 26.4.1 |
+
+CI checks all three APIs, runs the same JAR on each server above and verifies SQLite backups through the console. The 26.4 tests also migrate a sample legacy report, preserve a custom server name and add a moderator note. A separate integration test uses two connection pools against a disposable MySQL database. Local builds skip that test unless the test database is configured.
+
+Back up the plugin directory and database before upgrading. Stop the server, replace the previous JAR and keep the existing configuration and data files. Check interactive menus, permissions and moderation commands on a staging server before deploying, particularly on Paper 26.4 alpha.
 
 For release history, see [CHANGELOG.md](https://github.com/slyphmp4/CloverReports/blob/main/CHANGELOG.md).
 

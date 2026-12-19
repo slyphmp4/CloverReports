@@ -41,6 +41,7 @@ mkdir -p "$workdir/server/plugins"
 curl -fLsS --retry 3 --connect-timeout 15 -H "User-Agent: $user_agent" -o "$workdir/server/paper.jar" "$url"
 echo "$checksum  $workdir/server/paper.jar" | sha256sum --check --strict
 cp "$plugin_jar" "$workdir/server/plugins/CloverReports.jar"
+python3 "$(dirname "$0")/smoke_storage.py" seed "$workdir/server" "$minecraft_version"
 printf 'eula=true\n' > "$workdir/server/eula.txt"
 printf 'online-mode=false\nserver-ip=127.0.0.1\nserver-port=25573\nmax-players=1\n' > "$workdir/server/server.properties"
 
@@ -78,6 +79,7 @@ fi
 [[ -f "$workdir/server/plugins/CloverReports/reports.db" ]] || { echo "SQLite database was not created" >&2; exit 1; }
 
 echo "Paper $minecraft_version: server started; CloverReports enabled; config and SQLite database created."
+python3 "$(dirname "$0")/smoke_storage.py" check "$workdir/server" "$minecraft_version" >&3
 printf 'stop\n' >&3
 for ((i = 0; i < 30; i++)); do
   if ! kill -0 "$server_pid" 2>/dev/null; then

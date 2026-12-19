@@ -93,18 +93,25 @@ public final class ReportsGUI {
     }
 
     public static void openReportsGUI(Player player, ReportManager reportManager, ReportListType listType, HistoryFilter filter, int page) {
+        if (!player.hasPermission("cloverreports.view")) {
+            if (player.getOpenInventory().getTopInventory().getHolder() instanceof ReportsHolder) {
+                player.closeInventory();
+            }
+            return;
+        }
         long request = REQUEST_SEQUENCE.incrementAndGet();
         REQUESTS.put(player.getUniqueId(), request);
         Inventory expectedInventory = player.getOpenInventory().getTopInventory();
         String status = listType == ReportListType.ACTIVE ? ReportManager.STATUS_PENDING : ReportManager.STATUS_RESOLVED;
-        Bukkit.getScheduler().runTaskAsynchronously(CloverReports.getInstance(), () -> {
+        CloverReports plugin = CloverReports.getInstance();
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             CasePage casePage = reportManager.getCasePage(status, filter, page, REPORTS_PER_PAGE);
-            Bukkit.getScheduler().runTask(CloverReports.getInstance(), () -> {
-                if (!Long.valueOf(request).equals(REQUESTS.get(player.getUniqueId()))) {
-                    return;
-                }
-                REQUESTS.remove(player.getUniqueId(), request);
-                if (!player.isOnline()) {
+            if (!plugin.isEnabled()) {
+                return;
+            }
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                if (!REQUESTS.remove(player.getUniqueId(), request)
+                        || !player.isOnline() || !player.hasPermission("cloverreports.view")) {
                     return;
                 }
                 if (player.getOpenInventory().getTopInventory() != expectedInventory) {

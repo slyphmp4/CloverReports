@@ -47,6 +47,7 @@ curl -fLsS --retry 3 --connect-timeout 15 -H "User-Agent: $user_agent" -o "$serv
 echo "$fabric_sha512  $server/mods/fabric-api.jar" | sha512sum --check --strict
 
 cp "$plugin_jar" "$server/plugins/CloverReports.jar"
+python3 "$(dirname "$0")/smoke_storage.py" seed "$server" "$minecraft_version"
 printf 'eula=true\n' > "$server/eula.txt"
 printf 'online-mode=false\nserver-ip=127.0.0.1\nserver-port=25574\nmax-players=1\n' > "$server/server.properties"
 mkfifo "$server/console.in"
@@ -83,6 +84,7 @@ fi
 [[ -f "$server/plugins/CloverReports/reports.db" ]] || { echo "Missing Cardboard SQLite database" >&2; exit 1; }
 echo "Cardboard $bridge: CloverReports enabled and SQLite initialized."
 
+python3 "$(dirname "$0")/smoke_storage.py" check "$server" "$minecraft_version" >&3
 printf 'stop\n' >&3
 for ((i = 0; i < 35; i++)); do
   if ! kill -0 "$server_pid" 2>/dev/null; then

@@ -77,6 +77,9 @@ tasks.register('prepareTestRuntime', Sync) {
 tasks.named('test') {
     dependsOn tasks.named('prepareTestRuntime')
     useJUnitPlatform()
+    if (System.getenv('CI') == 'true') {
+        testLogging.events 'passed', 'skipped', 'failed'
+    }
     jvmArgs '--enable-native-access=ALL-UNNAMED'
     maxHeapSize = '512m'
     testClassesDirs = files(testRuntimeTests)
