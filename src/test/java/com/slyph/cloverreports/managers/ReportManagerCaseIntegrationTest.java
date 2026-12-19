@@ -5,6 +5,7 @@ import com.slyph.cloverreports.models.CasePage;
 import com.slyph.cloverreports.models.HistoryFilter;
 import com.slyph.cloverreports.models.ReportCase;
 import com.slyph.cloverreports.models.ReportLog;
+import com.slyph.cloverreports.utils.ChatUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -267,6 +268,56 @@ final class ReportManagerCaseIntegrationTest {
         assertTrue(secondManager.resolveCase(takeover.getLease(), ReportManager.ACTION_CLOSED, "Done"));
         assertEquals(0, countRows("case_review_leases"));
         assertEquals(ReportManager.STATUS_RESOLVED, firstManager.getCase(caseId).orElseThrow().getStatus());
+    }
+
+    @Test
+    void onlyAnExplicitClearRemovesNotes() {
+        UUID moderator = UUID.randomUUID();
+        long id = firstManager.submitReport(UUID.randomUUID(), "Reporter", UUID.randomUUID(),
+                "Target", "spam", "Spam", null).getCaseId();
+        assertEquals(ReportManager.ModeratorNoteUpdateResult.SUCCESS,
+                firstManager.updateModeratorNote(id, "Keep this", moderator, "Mod"));
+        for (String empty : List.of("", "   ", ChatUtil.escapeUserText("\u00a7a"))) {
+            assertEquals(ReportManager.ModeratorNoteUpdateResult.ERROR,
+                    firstManager.updateModeratorNote(id, empty, moderator, "Mod"));
+        }
+        assertEquals("Keep this", secondManager.getCase(id).orElseThrow().getNotes().getFirst().getNote());
+        assertEquals(ReportManager.ModeratorNoteUpdateResult.SUCCESS,
+                firstManager.updateModeratorNote(id, null, moderator, "Mod"));
+        assertTrue(secondManager.getCase(id).orElseThrow().getNotes().isEmpty());
+    }
+
+    @Test
+    void recoveryIsAtomicAndOnlyResetsStaleProcessingCases() throws Exception {
+        long id = firstManager.submitReport(UUID.randomUUID(), "Reporter", UUID.randomUUID(),
+                "Target", "spam", "Spam", null).getCaseId();
+        var lease = firstManager.claimReview(id, UUID.randomUUID(), "Mod").getLease();
+        assertTrue(firstManager.startPunishment(lease, "Spam"));
+        secondManager.recoverInterruptedPunishments();
+        assertCaseStatus(id, ReportManager.STATUS_PROCESSING);
+
+        try (Connection connection = databaseManager.getConnection(); Statement sql = connection.createStatement()) {
+            sql.executeUpdate("UPDATE report_cases SET updated_at = 1 WHERE id = " + id);
+            sql.execute("CREATE TRIGGER reject_reset BEFORE UPDATE OF status ON reports "
+                    + "BEGIN SELECT RAISE(ABORT, 'simulated report update failure'); END");
+        }
+        secondManager.recoverInterruptedPunishments();
+        assertCaseStatus(id, ReportManager.STATUS_PROCESSING);
+        try (Connection connection = databaseManager.getConnection(); Statement sql = connection.createStatement()) {
+            sql.execute("DROP TRIGGER reject_reset");
+        }
+        secondManager.recoverInterruptedPunishments();
+        assertCaseStatus(id, ReportManager.STATUS_PENDING);
+        assertTrue(firstManager.startPunishment(lease, "Spam"));
+        assertTrue(firstManager.completePunishment(lease, "Spam"));
+        secondManager.recoverInterruptedPunishments();
+        assertCaseStatus(id, ReportManager.STATUS_RESOLVED);
+    }
+
+    private void assertCaseStatus(long id, String expected) {
+        ReportCase current = firstManager.getCase(id).orElseThrow();
+        assertEquals(expected, current.getStatus());
+        assertEquals(expected, current.getReports().getFirst().getStatus());
     }
 
     @Test

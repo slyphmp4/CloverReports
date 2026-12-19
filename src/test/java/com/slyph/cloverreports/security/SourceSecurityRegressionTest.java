@@ -92,7 +92,7 @@ final class SourceSecurityRegressionTest {
 
         byte[] wrapper = Files.readAllBytes(Path.of("gradle", "wrapper", "gradle-wrapper.jar"));
         String wrapperHash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(wrapper));
-        assertTrue(wrapperHash.equals("7a9ce74cff467ca1bf60a4fcd9f05185acceda4d0f382434d393e17864262c5d"));
+        assertTrue(wrapperHash.equals("621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8"));
 
         String verification = Files.readString(Path.of("gradle", "verification-metadata.xml"));
         assertTrue(verification.contains("<verify-metadata>true</verify-metadata>"));

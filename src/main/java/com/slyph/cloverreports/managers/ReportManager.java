@@ -946,7 +946,11 @@ public final class ReportManager {
     }
 
     public ModeratorNoteUpdateResult updateModeratorNote(long caseId, String note, UUID moderatorUuid, String moderator) {
-        String prepared = trimNullable(note, getIntSetting("note-input.max-length", 512));
+        // Only an explicit clear request passes null. Sanitized text can become empty.
+        String prepared = note == null ? null : trimToLength(note, Math.max(1, getIntSetting("note-input.max-length", 512)));
+        if (prepared != null && prepared.isBlank()) {
+            return ModeratorNoteUpdateResult.ERROR;
+        }
         mutationLock.lock();
         try (Connection connection = databaseManager.getConnection()) {
             boolean autoCommit = connection.getAutoCommit();
@@ -1144,8 +1148,18 @@ public final class ReportManager {
     public void recoverInterruptedPunishments() {
         mutationLock.lock();
         try (Connection connection = databaseManager.getConnection()) {
-            recoverInterruptedPunishments(connection);
-            invalidateCaches();
+            boolean autoCommit = connection.getAutoCommit();
+            connection.setAutoCommit(false);
+            try {
+                recoverInterruptedPunishments(connection);
+                connection.commit();
+                invalidateCaches();
+            } catch (SQLException exception) {
+                rollback(connection);
+                throw exception;
+            } finally {
+                restoreAutoCommit(connection, autoCommit);
+            }
         } catch (SQLException exception) {
             logError("Punishment recovery", exception);
         } finally {
@@ -2129,7 +2143,8 @@ public final class ReportManager {
     }
 
     private void recoverInterruptedPunishments(Connection connection) throws SQLException {
-        long cutoff = databaseNow(connection) - Math.max(30L, getLongSetting("actions.processing-timeout-seconds", 120L)) * 1_000L;
+        long now = databaseNow(connection);
+        long cutoff = now - Math.max(30L, getLongSetting("actions.processing-timeout-seconds", 120L)) * 1_000L;
         List<Long> caseIds = new ArrayList<>();
         try (PreparedStatement select = connection.prepareStatement("SELECT id FROM report_cases WHERE status = ? AND updated_at < ?")) {
             select.setString(1, STATUS_PROCESSING);
@@ -2140,15 +2155,20 @@ public final class ReportManager {
                 }
             }
         }
-        for (long caseId : caseIds) {
-            try (PreparedStatement update = connection.prepareStatement(
-                    "UPDATE report_cases SET status = ?, active_key = identity_key, updated_at = ?, resolved_by = NULL, resolved_by_uuid = NULL, resolved_at = NULL, action = NULL, resolution_reason = NULL WHERE id = ?")) {
+        // Another server may have completed or restarted the punishment since the SELECT.
+        try (PreparedStatement update = connection.prepareStatement(
+                "UPDATE report_cases SET status = ?, active_key = identity_key, updated_at = ?, resolved_by = NULL, resolved_by_uuid = NULL, resolved_at = NULL, action = NULL, resolution_reason = NULL "
+                        + "WHERE id = ? AND status = ? AND updated_at < ?")) {
+            for (long caseId : caseIds) {
                 update.setString(1, STATUS_PENDING);
-                update.setLong(2, databaseNow(connection));
+                update.setLong(2, now);
                 update.setLong(3, caseId);
-                update.executeUpdate();
+                update.setString(4, STATUS_PROCESSING);
+                update.setLong(5, cutoff);
+                if (update.executeUpdate() == 1) {
+                    clearLegacyResolution(connection, caseId);
+                }
             }
-            clearLegacyResolution(connection, caseId);
         }
     }
 

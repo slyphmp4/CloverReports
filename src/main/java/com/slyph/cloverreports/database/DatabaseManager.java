@@ -3,6 +3,7 @@ package com.slyph.cloverreports.database;
 import com.slyph.cloverreports.CloverReports;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import org.bukkit.configuration.ConfigurationSection;
 
 import java.io.File;
 import java.io.IOException;
@@ -48,8 +49,11 @@ public final class DatabaseManager {
 
     public static DatabaseManager fromCurrentConfig(CloverReports plugin) {
         Objects.requireNonNull(plugin, "plugin");
-        DatabaseManager loader = new DatabaseManager(plugin, plugin.getLogger(), null);
-        return new DatabaseManager(plugin, plugin.getLogger(), loader.loadSettings());
+        return fromConfig(plugin, plugin.getConfig(), plugin.getDataFolder().toPath(), plugin.getLogger());
+    }
+
+    static DatabaseManager fromConfig(CloverReports plugin, ConfigurationSection config, Path folder, Logger logger) {
+        return new DatabaseManager(plugin, logger, readSettings(config, folder, logger));
     }
 
     private DatabaseManager(CloverReports plugin, Logger logger, Settings fixedSettings) {
@@ -229,30 +233,34 @@ public final class DatabaseManager {
     }
 
     private Settings loadSettings() {
-        String type = normalizeStorageType(plugin.getConfig().getString("storage.type", "sqlite"));
-        long connectionTimeout = Math.max(1_000L, plugin.getConfig().getLong("storage.connection-timeout-ms", 5_000L));
+        return readSettings(plugin.getConfig(), plugin.getDataFolder().toPath(), logger);
+    }
+
+    private static Settings readSettings(ConfigurationSection config, Path folder, Logger logger) {
+        String type = normalizeStorageType(config.getString("storage.type", "sqlite"), logger);
+        long connectionTimeout = Math.max(1_000L, config.getLong("storage.connection-timeout-ms", 5_000L));
         if (type.equals("mysql")) {
-            String host = plugin.getConfig().getString("mysql.host", "localhost");
-            boolean useSsl = plugin.getConfig().getBoolean("mysql.use-ssl", true);
+            String host = config.getString("mysql.host", "localhost");
+            boolean useSsl = config.getBoolean("mysql.use-ssl", true);
             if (!useSsl && !isLocalDatabaseHost(host)) {
                 throw new IllegalArgumentException("mysql.use-ssl may be disabled only for localhost or an explicit loopback address");
             }
             return Settings.mysql(
                     host,
-                    Math.max(1, Math.min(65_535, plugin.getConfig().getInt("mysql.port", 3306))),
-                    plugin.getConfig().getString("mysql.database", "cloverreports"),
-                    plugin.getConfig().getString("mysql.username", "cloverreports"),
-                    plugin.getConfig().getString("mysql.password", ""),
-                    Math.max(2, plugin.getConfig().getInt("mysql.maximum-pool-size", 10)),
+                    Math.max(1, Math.min(65_535, config.getInt("mysql.port", 3306))),
+                    config.getString("mysql.database", "cloverreports"),
+                    config.getString("mysql.username", "cloverreports"),
+                    config.getString("mysql.password", ""),
+                    Math.max(2, config.getInt("mysql.maximum-pool-size", 10)),
                     connectionTimeout,
-                    Math.max(1_000, plugin.getConfig().getInt("mysql.socket-timeout-ms", 10_000)),
+                    Math.max(1_000, config.getInt("mysql.socket-timeout-ms", 10_000)),
                     useSsl,
-                    Math.max(5, plugin.getConfig().getInt("mysql.schema-lock-timeout-seconds", 120))
+                    Math.max(5, config.getInt("mysql.schema-lock-timeout-seconds", 120))
             );
         }
 
-        Path dataFolder = plugin.getDataFolder().toPath().toAbsolutePath().normalize();
-        Path databaseFile = resolveConfinedPath(dataFolder, plugin.getConfig().getString("sqlite.file", "reports.db"), "sqlite.file");
+        Path dataFolder = folder.toAbsolutePath().normalize();
+        Path databaseFile = resolveConfinedPath(dataFolder, config.getString("sqlite.file", "reports.db"), "sqlite.file");
         return Settings.sqlite(databaseFile, dataFolder, connectionTimeout);
     }
 
@@ -900,7 +908,7 @@ public final class DatabaseManager {
                 || host.equals("[::1]");
     }
 
-    private String normalizeStorageType(String configuredType) {
+    private static String normalizeStorageType(String configuredType, Logger logger) {
         String type = configuredType == null ? "sqlite" : configuredType.trim().toLowerCase(Locale.ROOT);
         if (type.equals("mysql")) {
             return "mysql";
