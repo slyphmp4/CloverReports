@@ -22,10 +22,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-user_agent="CloverReports-CI/1.4.0 (https://github.com/slyphmp4/CloverReports)"
-builds_url="https://fill.papermc.io/v3/projects/paper/versions/${minecraft_version}/builds"
-builds="$(curl -fLsS --retry 3 --connect-timeout 15 -H "User-Agent: $user_agent" "$builds_url")"
-download="$(jq -er 'first(.[] | select(.channel == "STABLE")) | .downloads."server:default"' <<<"$builds")"
+user_agent="CloverReports-CI/1.5.0 (https://github.com/slyphmp4/CloverReports)"
+case "$minecraft_version" in
+  26.2) build=135 ;;
+  26.3) build=277 ;;
+  26.4) build=71 ;; # 26.4 alpha
+  *) echo "Unsupported Minecraft version" >&2; exit 2 ;;
+esac
+build_url="https://fill.papermc.io/v3/projects/paper/versions/${minecraft_version}/builds/${build}"
+metadata="$(curl -fLsS --retry 3 --connect-timeout 15 --max-time 180 -H "User-Agent: $user_agent" "$build_url")"
+download="$(jq -er '.downloads."server:default"' <<<"$metadata")"
 url="$(jq -er '.url' <<<"$download")"
 checksum="$(jq -er '.checksums.sha256' <<<"$download")"
 [[ "$url" == https://fill-data.papermc.io/* ]] || { echo "Unexpected Paper download host" >&2; exit 1; }

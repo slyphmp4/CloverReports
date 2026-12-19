@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class ReportSubmissionListener implements Listener {
 
@@ -171,7 +172,9 @@ public final class ReportSubmissionListener implements Listener {
         if (input == null || !ChatInputRegistry.isOwnedBy(playerUuid, CHAT_INPUT_OWNER)) {
             return false;
         }
-        Bukkit.getScheduler().runTask(plugin, () -> handleEvidenceChat(playerUuid, input, message));
+        if (input.queued.compareAndSet(false, true)) {
+            Bukkit.getScheduler().runTask(plugin, () -> handleEvidenceChat(playerUuid, input, message));
+        }
         return true;
     }
 
@@ -282,6 +285,11 @@ public final class ReportSubmissionListener implements Listener {
         cancelEvidenceTimeout(playerUuid);
         Player player = Bukkit.getPlayer(playerUuid);
         if (player == null || !player.isOnline()) {
+            return;
+        }
+
+        if (!player.hasPermission("cloverreports.report") || !player.hasPermission("cloverreports.report.evidence")) {
+            send(player, "no-permission", "&cУ вас нет прав на добавление вложений.", Map.of());
             return;
         }
 
@@ -605,6 +613,7 @@ public final class ReportSubmissionListener implements Listener {
         private final int reasonPage;
         private final ReportReason reason;
         private final String previousEvidenceUrl;
+        private final AtomicBoolean queued = new AtomicBoolean();
 
         private PendingEvidenceInput(String targetName, UUID targetUuid, int reasonPage, ReportReason reason, String previousEvidenceUrl) {
             this.targetName = targetName;

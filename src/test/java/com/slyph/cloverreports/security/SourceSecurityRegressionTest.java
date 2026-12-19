@@ -44,6 +44,16 @@ final class SourceSecurityRegressionTest {
     }
 
     @Test
+    void evidenceChatQueuesOnlyOneTaskPerInputAndRechecksPermissions() throws Exception {
+        String source = Files.readString(Path.of("src/main/java/com/slyph/cloverreports/gui/submission/ReportSubmissionListener.java"));
+        assertTrue(source.contains("input.queued.compareAndSet(false, true)"));
+        int processing = source.indexOf("private void handleEvidenceChat");
+        int permission = source.indexOf("!player.hasPermission(\"cloverreports.report.evidence\")", processing);
+        int validation = source.indexOf("evidenceValidator.validate(message)", processing);
+        assertTrue(processing >= 0 && permission > processing && validation > permission);
+    }
+
+    @Test
     void tabCompletersReadOnlyTheAsynchronousSuggestionSnapshot() throws Exception {
         for (String fileName : List.of("CloverReportsTabCompleter.java", "ViewReportsTabCompleter.java")) {
             String source = Files.readString(Path.of("src/main/java/com/slyph/cloverreports/commands", fileName));
