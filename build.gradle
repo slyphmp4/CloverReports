@@ -8,10 +8,11 @@ plugins {
 }
 
 group = 'com.slyph'
-version = '1.4.0'
+version = '1.5.0'
 def pluginVersion = version.toString()
 
-def paperApiVersion = findProperty('paperApiVersion') ?: '26.3.build.255-stable'
+def minimumPaperApi = '26.2.build.117-stable'
+def paperApiVersion = findProperty('paperApiVersion') ?: minimumPaperApi
 
 def sha256Stream = { InputStream input ->
     MessageDigest digest = MessageDigest.getInstance('SHA-256')
@@ -36,14 +37,14 @@ repositories {
 dependencies {
     compileOnly "io.papermc.paper:paper-api:${paperApiVersion}"
     implementation 'com.zaxxer:HikariCP:7.1.0'
-    implementation('com.mysql:mysql-connector-j:26.7.0') {
+    implementation('com.mysql:mysql-connector-j:26.10.0') {
         exclude group: 'com.google.protobuf', module: 'protobuf-java'
     }
-    implementation 'org.xerial:sqlite-jdbc:3.53.2.1'
+    implementation 'org.xerial:sqlite-jdbc:3.55.0.0'
     testImplementation "io.papermc.paper:paper-api:${paperApiVersion}"
     testImplementation 'org.junit.jupiter:junit-jupiter:6.1.3'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
-    testImplementation 'org.yaml:snakeyaml:2.6'
+    testImplementation 'org.yaml:snakeyaml:2.7'
 }
 
 java {
@@ -76,6 +77,9 @@ tasks.register('prepareTestRuntime', Sync) {
 tasks.named('test') {
     dependsOn tasks.named('prepareTestRuntime')
     useJUnitPlatform()
+    if (System.getenv('CI') == 'true') {
+        testLogging.events 'passed', 'skipped', 'failed'
+    }
     jvmArgs '--enable-native-access=ALL-UNNAMED'
     maxHeapSize = '512m'
     testClassesDirs = files(testRuntimeTests)
@@ -95,6 +99,12 @@ tasks.named('jar') {
 }
 
 tasks.named('shadowJar') {
+    inputs.property('paperApiVersion', paperApiVersion)
+    doFirst {
+        if (paperApiVersion != minimumPaperApi) {
+            throw new GradleException('Build the unified JAR against ' + minimumPaperApi + '. Use the test task for other Paper APIs.')
+        }
+    }
     archiveClassifier.set('')
     duplicatesStrategy = DuplicatesStrategy.INCLUDE
     mergeServiceFiles()

@@ -13,6 +13,7 @@ import com.slyph.cloverreports.models.ReportCase;
 import com.slyph.cloverreports.reasons.ReportReasons;
 import com.slyph.cloverreports.submission.EvidenceUrlValidator;
 import com.slyph.cloverreports.utils.ChatUtil;
+import com.slyph.cloverreports.utils.InputValidator;
 import com.slyph.cloverreports.utils.Messages;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
@@ -22,6 +23,7 @@ import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Material;
+import org.bukkit.OfflinePlayer;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -180,35 +182,36 @@ public final class GUIListener implements Listener {
 
     private boolean captureNoteChat(Player player, String message) {
         UUID playerId = player.getUniqueId();
-        if (!ChatInputRegistry.isOwnedBy(playerId, NOTE_INPUT_OWNER)) {
-            return false;
-        }
         PendingNoteInput input = pendingNoteInputs.get(playerId);
-        if (input == null) {
-            ChatInputRegistry.release(playerId, NOTE_INPUT_OWNER);
+        if (input == null || !ChatInputRegistry.isOwnedBy(playerId, NOTE_INPUT_OWNER)) {
             return false;
         }
+        // Keep cancelling private chat until the main thread consumes this exact prompt.
+        if (input.queued.compareAndSet(false, true)) {
+            runMain(() -> consumeNoteChat(playerId, input, message));
+        }
+        return true;
+    }
+
+    private void consumeNoteChat(UUID playerId, PendingNoteInput input, String message) {
         if (!pendingNoteInputs.remove(playerId, input)) {
-            return false;
+            return;
         }
         ChatInputRegistry.release(playerId, NOTE_INPUT_OWNER);
+        cancelNoteInputTimeout(playerId);
         OperationSession operation = new OperationSession(input.lease);
         OperationSession existing = activeOperations.putIfAbsent(playerId, operation);
         if (existing != null) {
-            runMain(() -> {
-                cancelNoteInputTimeout(playerId);
-                Player online = Bukkit.getPlayer(playerId);
-                if (online != null) {
-                    send(online, "action-error", "&cНе удалось выполнить действие.", Map.of());
-                }
-                if (!matches(existing, input.lease)) {
-                    releaseLeaseAsync(input.lease, true);
-                }
-            });
-            return true;
+            Player online = Bukkit.getPlayer(playerId);
+            if (online != null) {
+                send(online, "action-error", "&cНе удалось выполнить действие.", Map.of());
+            }
+            if (!matches(existing, input.lease)) {
+                releaseLeaseAsync(input.lease, true);
+            }
+            return;
         }
-        runMain(() -> beginNoteProcessing(playerId, input, operation, message));
-        return true;
+        beginNoteProcessing(playerId, input, operation, message);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -314,7 +317,8 @@ public final class GUIListener implements Listener {
         Player player = Bukkit.getPlayer(playerId);
         if (result.isAcquired()) {
             ReviewLease lease = result.getLease();
-            if (player == null || !player.isOnline() || !isSameListContext(player, source)) {
+            if (player == null || !player.isOnline() || !player.hasPermission("cloverreports.view")
+                    || !isSameListContext(player, source)) {
                 releaseLeaseAsync(lease, true);
                 return;
             }
@@ -333,7 +337,7 @@ public final class GUIListener implements Listener {
             requestReportListRefresh();
             return;
         }
-        if (player == null || !player.isOnline()) {
+        if (player == null || !player.isOnline() || !player.hasPermission("cloverreports.view")) {
             return;
         }
         if (result.getStatus() == ReviewClaimStatus.HELD_BY_OTHER) {
@@ -519,18 +523,17 @@ public final class GUIListener implements Listener {
         if (activeOperations.putIfAbsent(playerId, operation) != null) {
             return;
         }
-        String moderatorName = player.getName();
         String reason = holder.getBanReason() == null || holder.getBanReason().isBlank() ? Messages.getPlain("ban-reason") : holder.getBanReason();
         player.closeInventory();
         runAsync(() -> {
-            boolean started = reportManager.startPunishment(holder.getLease(), reason);
+            boolean started = reportManager.startPunishment(holder.getLease(), reason, holder.getReportCase());
             if (!started) {
                 reportManager.releaseReview(holder.getLease());
                 runMain(() -> finishPunishment(playerId, operation, holder, PunishmentResult.notStarted()));
                 return;
             }
             runMain(() -> {
-                boolean commandsSuccessful = executePunishmentCommands(moderatorName, holder.getReportedPlayer(), reason);
+                boolean commandsSuccessful = executePunishmentCommands(player, holder.getReportCase(), reason);
                 runAsync(() -> {
                     boolean finalized = commandsSuccessful
                             ? reportManager.completePunishment(holder.getLease(), reason)
@@ -575,34 +578,20 @@ public final class GUIListener implements Listener {
     }
 
     private void beginNoteInput(Player player, ReportActionHolder holder) {
-        UUID playerId = player.getUniqueId();
-        if (pendingNoteInputs.containsKey(playerId)) {
-            send(player, "chat-input-busy", "&eСначала завершите текущий ввод в чат.", Map.of());
-            return;
-        }
-        if (!ChatInputRegistry.claim(playerId, NOTE_INPUT_OWNER)) {
-            send(player, "chat-input-busy", "&eСначала завершите текущий ввод в чат.", Map.of());
-            return;
-        }
-        boolean started = renewThen(
-                player,
-                holder,
-                ReportManager.LIVE_STATUS_IN_WORK,
-                () -> activateNoteInput(player, holder),
-                () -> ChatInputRegistry.release(playerId, NOTE_INPUT_OWNER)
-        );
-        if (!started) {
-            ChatInputRegistry.release(playerId, NOTE_INPUT_OWNER);
-        }
+        renewThen(player, holder, ReportManager.LIVE_STATUS_IN_WORK, () -> activateNoteInput(player, holder));
     }
 
     private void activateNoteInput(Player player, ReportActionHolder holder) {
+        if (!requirePermission(player, "cloverreports.note")) {
+            return;
+        }
         UUID playerId = player.getUniqueId();
-        PendingNoteInput input = new PendingNoteInput(holder);
-        if (pendingNoteInputs.putIfAbsent(playerId, input) != null) {
+        if (pendingNoteInputs.containsKey(playerId) || !ChatInputRegistry.claim(playerId, NOTE_INPUT_OWNER)) {
             send(player, "chat-input-busy", "&eСначала завершите текущий ввод в чат.", Map.of());
             return;
         }
+        PendingNoteInput input = new PendingNoteInput(holder);
+        pendingNoteInputs.put(playerId, input);
         player.closeInventory();
         send(player, "note-input-start", "&bНапишите заметку по %player% в чат. Для отмены нажмите ЛКМ по воздуху или блоку.", Map.of(
                 "%player%", holder.getReportedPlayer(),
@@ -612,14 +601,13 @@ public final class GUIListener implements Listener {
     }
 
     private void beginNoteProcessing(UUID playerId, PendingNoteInput input, OperationSession operation, String message) {
-        cancelNoteInputTimeout(playerId);
         Player player = Bukkit.getPlayer(playerId);
         if (player == null || !player.isOnline()) {
             activeOperations.remove(playerId, operation);
             releaseLeaseAsync(input.lease, true);
             return;
         }
-        if (!player.hasPermission("cloverreports.note")) {
+        if (!player.hasPermission("cloverreports.view") || !player.hasPermission("cloverreports.note")) {
             activeOperations.remove(playerId, operation);
             send(player, "no-permission", "&cУ вас нет прав для этого действия.", Map.of());
             releaseLeaseAsync(input.lease, true);
@@ -636,7 +624,7 @@ public final class GUIListener implements Listener {
             return;
         }
         int maximumLength = Math.max(1, plugin.getConfig().getInt("note-input.max-length", 512));
-        if (message.isBlank() || message.length() > maximumLength) {
+        if (message.isBlank() || message.length() > maximumLength || !InputValidator.isSingleLine(message)) {
             if (message.length() > maximumLength) {
                 send(player, "note-too-long", "&cЗаметка не должна быть длиннее %limit% символов.", Map.of("%limit%", String.valueOf(maximumLength)));
             } else {
@@ -661,7 +649,7 @@ public final class GUIListener implements Listener {
             runMain(() -> {
                 activeOperations.remove(playerId, operation);
                 Player player = Bukkit.getPlayer(playerId);
-                if (player == null || !player.isOnline()) {
+                if (player == null || !player.isOnline() || !player.hasPermission("cloverreports.view")) {
                     if (renewed) {
                         releaseLeaseAsync(input.lease, true);
                     }
@@ -680,7 +668,7 @@ public final class GUIListener implements Listener {
     private void finishNoteUpdate(UUID playerId, PendingNoteInput input, OperationSession operation, boolean renewed, ModeratorNoteUpdateResult result, String message) {
         activeOperations.remove(playerId, operation);
         Player player = Bukkit.getPlayer(playerId);
-        if (player == null || !player.isOnline()) {
+        if (player == null || !player.isOnline() || !player.hasPermission("cloverreports.view")) {
             if (renewed) {
                 releaseLeaseAsync(input.lease, true);
             }
@@ -824,6 +812,9 @@ public final class GUIListener implements Listener {
     }
 
     private void teleportToReported(Player player, ReportActionHolder holder) {
+        if (!requirePermission(player, "cloverreports.action.teleport")) {
+            return;
+        }
         ReportCase reportCase = holder.getReportCase();
         Player target = reportCase.getReportedUuid() == null
                 ? Bukkit.getPlayerExact(reportCase.getReportedName())
@@ -832,7 +823,10 @@ public final class GUIListener implements Listener {
             send(player, "player-not-found", "&cИгрок %player% не найден онлайн.", Map.of("%player%", reportCase.getReportedName()));
             return;
         }
-        player.teleport(target.getLocation());
+        if (!player.teleport(target.getLocation())) {
+            send(player, "action-error", "&cНе удалось выполнить действие.", Map.of());
+            return;
+        }
         if (plugin.getConfig().getBoolean("actions.teleport-spectator", true)) {
             player.setGameMode(GameMode.SPECTATOR);
         }
@@ -855,15 +849,10 @@ public final class GUIListener implements Listener {
         player.closeInventory();
     }
 
-    private boolean renewThen(Player player, ReportActionHolder holder, String status, Runnable action) {
-        return renewThen(player, holder, status, action, () -> {
-        });
-    }
-
-    private boolean renewThen(Player player, ReportActionHolder holder, String status, Runnable action, Runnable abandoned) {
+    private void renewThen(Player player, ReportActionHolder holder, String status, Runnable action) {
         UUID playerId = player.getUniqueId();
         if (!validatingPlayers.add(playerId)) {
-            return false;
+            return;
         }
         runAsync(() -> {
             boolean renewed = reportManager.renewReview(holder.getLease(), status);
@@ -871,21 +860,22 @@ public final class GUIListener implements Listener {
                 validatingPlayers.remove(playerId);
                 Player online = Bukkit.getPlayer(playerId);
                 if (online == null || !online.isOnline() || !isCurrentHolder(online, holder)) {
-                    abandoned.run();
                     if (renewed) {
                         releaseLeaseAsync(holder.getLease(), true);
                     }
                     return;
                 }
+                if (!online.hasPermission("cloverreports.view")) {
+                    online.closeInventory();
+                    return;
+                }
                 if (!renewed) {
-                    abandoned.run();
                     expireSession(online, holder.getReportCase(), holder.getLease());
                     return;
                 }
                 action.run();
             });
         });
-        return true;
     }
 
     private void releaseAndOpenList(Player player, ReportActionHolder holder) {
@@ -1061,6 +1051,10 @@ public final class GUIListener implements Listener {
         for (Player player : Bukkit.getOnlinePlayers()) {
             InventoryHolder holder = player.getOpenInventory().getTopInventory().getHolder();
             if (holder instanceof ReportActionHolder) {
+                if (!player.hasPermission("cloverreports.view")) {
+                    player.closeInventory();
+                    continue;
+                }
                 ReportActionHolder actionHolder = (ReportActionHolder) holder;
                 String status = actionHolder.getMenuType() == ReportMenuType.ACTION
                         ? ReportManager.LIVE_STATUS_IN_WORK
@@ -1134,7 +1128,40 @@ public final class GUIListener implements Listener {
         }
     }
 
-    private boolean executePunishmentCommands(String moderatorName, String reportedPlayer, String reason) {
+    private boolean executePunishmentCommands(Player moderator, ReportCase reportCase, String reason) {
+        try {
+            if (!moderator.isOnline() || !moderator.hasPermission("cloverreports.view")
+                    || !moderator.hasPermission("cloverreports.action.ban")) {
+                return false;
+            }
+            String name = reportCase.getReportedName();
+            if (!InputValidator.isValidPlayerName(name) || !InputValidator.isSingleLine(reason)) {
+                return false;
+            }
+            UUID uuid = reportCase.getReportedUuid();
+            if (uuid != null) {
+                Player live = Bukkit.getPlayer(uuid);
+                if (live != null && !name.equalsIgnoreCase(live.getName())) {
+                    return false;
+                }
+                OfflinePlayer owner = Bukkit.getPlayerExact(name);
+                if (owner == null) {
+                    owner = Bukkit.getOfflinePlayerIfCached(name);
+                }
+                if (owner != null && !uuid.equals(owner.getUniqueId())) {
+                    return false;
+                }
+            }
+            return dispatchPunishmentCommands(moderator.getName(), name, reason);
+        } catch (RuntimeException exception) {
+            // Return through cancelPunishment so a command failure cannot strand a case in PROCESSING.
+            plugin.getLogger().log(java.util.logging.Level.WARNING,
+                    "Punishment command failed for case " + reportCase.getId(), exception);
+            return false;
+        }
+    }
+
+    private boolean dispatchPunishmentCommands(String moderatorName, String reportedPlayer, String reason) {
         List<String> commands = ReportReasons.getPunishmentCommands(reason);
         if (commands.isEmpty()) {
             commands = plugin.getConfig().getStringList("punishments.ban.commands");
@@ -1142,7 +1169,7 @@ public final class GUIListener implements Listener {
         if (commands.isEmpty()) {
             commands = List.of("ban %player% %reason%");
         }
-        boolean success = true;
+        List<String> preparedCommands = new ArrayList<>();
         for (String command : commands) {
             String prepared = command
                     .replace("%player%", reportedPlayer)
@@ -1151,11 +1178,17 @@ public final class GUIListener implements Listener {
             if (prepared.startsWith("/")) {
                 prepared = prepared.substring(1);
             }
-            if (prepared.isBlank() || !Bukkit.dispatchCommand(Bukkit.getConsoleSender(), prepared)) {
-                success = false;
+            if (prepared.isBlank() || !InputValidator.isSingleLine(prepared)) {
+                return false;
+            }
+            preparedCommands.add(prepared);
+        }
+        for (String prepared : preparedCommands) {
+            if (!Bukkit.dispatchCommand(Bukkit.getConsoleSender(), prepared)) {
+                return false;
             }
         }
-        return success;
+        return true;
     }
 
     private void send(Player player, String path, String fallback, Map<String, String> placeholders) {
@@ -1196,6 +1229,7 @@ public final class GUIListener implements Listener {
 
     private static final class PendingNoteInput {
 
+        private final AtomicBoolean queued = new AtomicBoolean();
         private final ReportCase reportCase;
         private final ReviewLease lease;
         private final ReportListType returnListType;

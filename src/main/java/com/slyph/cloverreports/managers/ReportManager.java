@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.StringJoiner;
@@ -220,7 +221,19 @@ public final class ReportManager {
             try {
                 acquireSubmissionGuard(connection);
                 long now = databaseNow(connection);
-                if (reporterUuid != null && reportedUuid != null && !reporterUuid.equals(reportedUuid)) {
+                // A report may come from an old alias or a stale menu. Only a player observation
+                // can rename a known target or refresh ownership of their name in the history.
+                String knownName = reportedUuid == null ? null : currentPlayerName(connection, reportedUuid);
+                if (knownName != null) {
+                    safeReported = knownName;
+                    reportedKey = normalizePlayer(knownName);
+                    if (reporterKey.equals(reportedKey)) {
+                        connection.rollback();
+                        return SubmissionResult.error();
+                    }
+                }
+                boolean registerTarget = reportedUuid != null && knownName == null;
+                if (reporterUuid != null && registerTarget) {
                     if (reporterUuid.toString().compareTo(reportedUuid.toString()) < 0) {
                         upsertObservedIdentity(connection, reporterUuid, safeReporter, reporterKey, now);
                         upsertObservedIdentity(connection, reportedUuid, safeReported, reportedKey, now);
@@ -228,7 +241,7 @@ public final class ReportManager {
                         upsertObservedIdentity(connection, reportedUuid, safeReported, reportedKey, now);
                         upsertObservedIdentity(connection, reporterUuid, safeReporter, reporterKey, now);
                     }
-                } else if (reportedUuid != null) {
+                } else if (registerTarget) {
                     upsertObservedIdentity(connection, reportedUuid, safeReported, reportedKey, now);
                 } else if (reporterUuid != null) {
                     upsertObservedIdentity(connection, reporterUuid, safeReporter, reporterKey, now);
@@ -264,7 +277,8 @@ public final class ReportManager {
                         ? existingCase.getAsLong()
                         : findOrCreateOpenCase(connection, reportedUuid, safeReported, reportedKey, targetIdentityKey, now);
                 int maximumReports = Math.max(1, Math.min(10_000, getIntSetting("report.max-reports-per-case", DEFAULT_MAX_REPORTS_PER_CASE)));
-                if (countReportsInCase(connection, caseId) >= maximumReports) {
+                int previousCount = countReportsInCase(connection, caseId);
+                if (previousCount >= maximumReports) {
                     connection.rollback();
                     return SubmissionResult.capacity(caseId);
                 }
@@ -297,12 +311,14 @@ public final class ReportManager {
                 }
                 connection.commit();
                 invalidateCaches();
-                return SubmissionResult.success(caseId);
+                return new SubmissionResult(SubmissionStatus.SUCCESS, caseId, safeReported, previousCount + 1);
             } catch (SQLException exception) {
                 rollback(connection);
                 if (isConstraintViolation(exception)) {
-                    OptionalLong existing = findOpenCaseId(reportedUuid, safeReported);
-                    return existing.isPresent() ? SubmissionResult.duplicate(existing.getAsLong()) : SubmissionResult.error();
+                    // SQLite uses one connection. Do not request a second one while handling a conflict.
+                    OptionalLong existing = findOpenCaseId(connection, reportedUuid, safeReported, false);
+                    return existing.isPresent() && hasReporterInCase(connection, existing.getAsLong(), reporterIdentityKey, false)
+                            ? SubmissionResult.duplicate(existing.getAsLong()) : SubmissionResult.error();
                 }
                 logError("Report submission", exception);
                 return SubmissionResult.error();
@@ -786,6 +802,10 @@ public final class ReportManager {
     }
 
     public boolean startPunishment(ReviewLease lease, String resolutionReason) {
+        return startPunishment(lease, resolutionReason, null);
+    }
+
+    public boolean startPunishment(ReviewLease lease, String resolutionReason, ReportCase confirmedCase) {
         if (lease == null) {
             return false;
         }
@@ -797,6 +817,10 @@ public final class ReportManager {
                 long now = databaseNow(connection);
                 String status = lockCaseStatus(connection, lease.caseId);
                 if (!STATUS_PENDING.equals(status) || !validateLease(connection, lease, now, true)) {
+                    connection.rollback();
+                    return false;
+                }
+                if (confirmedCase != null && !matchesConfirmedTarget(connection, lease.caseId, confirmedCase)) {
                     connection.rollback();
                     return false;
                 }
@@ -946,7 +970,11 @@ public final class ReportManager {
     }
 
     public ModeratorNoteUpdateResult updateModeratorNote(long caseId, String note, UUID moderatorUuid, String moderator) {
-        String prepared = trimNullable(note, getIntSetting("note-input.max-length", 512));
+        // Only an explicit clear request passes null. Sanitized text can become empty.
+        String prepared = note == null ? null : trimToLength(note, Math.max(1, getIntSetting("note-input.max-length", 512)));
+        if (prepared != null && prepared.isBlank()) {
+            return ModeratorNoteUpdateResult.ERROR;
+        }
         mutationLock.lock();
         try (Connection connection = databaseManager.getConnection()) {
             boolean autoCommit = connection.getAutoCommit();
@@ -1144,8 +1172,18 @@ public final class ReportManager {
     public void recoverInterruptedPunishments() {
         mutationLock.lock();
         try (Connection connection = databaseManager.getConnection()) {
-            recoverInterruptedPunishments(connection);
-            invalidateCaches();
+            boolean autoCommit = connection.getAutoCommit();
+            connection.setAutoCommit(false);
+            try {
+                recoverInterruptedPunishments(connection);
+                connection.commit();
+                invalidateCaches();
+            } catch (SQLException exception) {
+                rollback(connection);
+                throw exception;
+            } finally {
+                restoreAutoCommit(connection, autoCommit);
+            }
         } catch (SQLException exception) {
             logError("Punishment recovery", exception);
         } finally {
@@ -1182,10 +1220,18 @@ public final class ReportManager {
 
         private final SubmissionStatus status;
         private final long caseId;
+        private final String reportedName;
+        private final int reportCount;
 
         private SubmissionResult(SubmissionStatus status, long caseId) {
+            this(status, caseId, null, 0);
+        }
+
+        private SubmissionResult(SubmissionStatus status, long caseId, String reportedName, int reportCount) {
             this.status = status;
             this.caseId = caseId;
+            this.reportedName = reportedName;
+            this.reportCount = reportCount;
         }
 
         public static SubmissionResult success(long caseId) {
@@ -1218,6 +1264,14 @@ public final class ReportManager {
 
         public SubmissionStatus getStatus() {
             return status;
+        }
+
+        public String getReportedName() {
+            return reportedName;
+        }
+
+        public int getReportCount() {
+            return reportCount;
         }
 
         public long getCaseId() {
@@ -1535,6 +1589,27 @@ public final class ReportManager {
                 }
             }
         }
+    }
+
+    private String currentPlayerName(Connection connection, UUID uuid) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT player_name FROM player_identities WHERE player_uuid = ?")) {
+            statement.setString(1, uuid.toString());
+            try (ResultSet result = statement.executeQuery()) {
+                return result.next() ? result.getString(1) : null;
+            }
+        }
+    }
+
+    private boolean matchesConfirmedTarget(Connection connection, long caseId, ReportCase confirmed) throws SQLException {
+        String name = confirmed.getReportedName();
+        UUID uuid = confirmed.getReportedUuid();
+        if (caseId != confirmed.getId() || !Objects.equals(uuid, resolveCaseUuid(connection, caseId))
+                || !name.equalsIgnoreCase(getCaseReportedName(connection, caseId))) {
+            return false;
+        }
+        UUID nameOwner = findIdentityUuid(connection, name);
+        return nameOwner == null || nameOwner.equals(uuid);
     }
 
     private UUID findIdentityUuid(Connection connection, String playerName) throws SQLException {
@@ -2129,7 +2204,8 @@ public final class ReportManager {
     }
 
     private void recoverInterruptedPunishments(Connection connection) throws SQLException {
-        long cutoff = databaseNow(connection) - Math.max(30L, getLongSetting("actions.processing-timeout-seconds", 120L)) * 1_000L;
+        long now = databaseNow(connection);
+        long cutoff = now - Math.max(30L, getLongSetting("actions.processing-timeout-seconds", 120L)) * 1_000L;
         List<Long> caseIds = new ArrayList<>();
         try (PreparedStatement select = connection.prepareStatement("SELECT id FROM report_cases WHERE status = ? AND updated_at < ?")) {
             select.setString(1, STATUS_PROCESSING);
@@ -2140,15 +2216,20 @@ public final class ReportManager {
                 }
             }
         }
-        for (long caseId : caseIds) {
-            try (PreparedStatement update = connection.prepareStatement(
-                    "UPDATE report_cases SET status = ?, active_key = identity_key, updated_at = ?, resolved_by = NULL, resolved_by_uuid = NULL, resolved_at = NULL, action = NULL, resolution_reason = NULL WHERE id = ?")) {
+        // Another server may have completed or restarted the punishment since the SELECT.
+        try (PreparedStatement update = connection.prepareStatement(
+                "UPDATE report_cases SET status = ?, active_key = identity_key, updated_at = ?, resolved_by = NULL, resolved_by_uuid = NULL, resolved_at = NULL, action = NULL, resolution_reason = NULL "
+                        + "WHERE id = ? AND status = ? AND updated_at < ?")) {
+            for (long caseId : caseIds) {
                 update.setString(1, STATUS_PENDING);
-                update.setLong(2, databaseNow(connection));
+                update.setLong(2, now);
                 update.setLong(3, caseId);
-                update.executeUpdate();
+                update.setString(4, STATUS_PROCESSING);
+                update.setLong(5, cutoff);
+                if (update.executeUpdate() == 1) {
+                    clearLegacyResolution(connection, caseId);
+                }
             }
-            clearLegacyResolution(connection, caseId);
         }
     }
 
@@ -2164,7 +2245,9 @@ public final class ReportManager {
 
     private void appendIdentityPredicate(StringBuilder sql, List<Object> parameters, String uuidColumn, String nameColumn, UUID uuid, String name) {
         if (uuid != null) {
-            sql.append("(").append(uuidColumn).append(" = ? OR ").append(nameColumn).append(" = ?)");
+            // Legacy rows may lack UUIDs. A matching name never overrides a different UUID.
+            sql.append("(").append(uuidColumn).append(" = ? OR (").append(uuidColumn)
+                    .append(" IS NULL AND ").append(nameColumn).append(" = ?))");
             parameters.add(uuid.toString());
             parameters.add(normalizePlayer(name));
         } else {

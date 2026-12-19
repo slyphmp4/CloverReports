@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class ReportSubmissionListener implements Listener {
 
@@ -171,7 +172,9 @@ public final class ReportSubmissionListener implements Listener {
         if (input == null || !ChatInputRegistry.isOwnedBy(playerUuid, CHAT_INPUT_OWNER)) {
             return false;
         }
-        Bukkit.getScheduler().runTask(plugin, () -> handleEvidenceChat(playerUuid, input, message));
+        if (input.queued.compareAndSet(false, true)) {
+            Bukkit.getScheduler().runTask(plugin, () -> handleEvidenceChat(playerUuid, input, message));
+        }
         return true;
     }
 
@@ -285,6 +288,11 @@ public final class ReportSubmissionListener implements Listener {
             return;
         }
 
+        if (!player.hasPermission("cloverreports.report") || !player.hasPermission("cloverreports.report.evidence")) {
+            send(player, "no-permission", "&cУ вас нет прав на добавление вложений.", Map.of());
+            return;
+        }
+
         String normalizedInput = message.toLowerCase(Locale.ROOT);
         if (normalizedInput.equals("cancel") || normalizedInput.equals("отмена")) {
             send(player, "evidence-input-cancelled", "&eДобавление ссылки отменено.", Map.of());
@@ -373,6 +381,7 @@ public final class ReportSubmissionListener implements Listener {
 
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
             AsyncSubmissionResult asyncResult;
+            String confirmedName = targetName;
             try {
                 UUID effectiveTargetUuid = targetUuid == null ? reportManager.resolveKnownPlayerUuid(targetName) : targetUuid;
                 if (requireKnownPlayer && effectiveTargetUuid == null) {
@@ -391,12 +400,14 @@ public final class ReportSubmissionListener implements Listener {
                                 asyncResult = AsyncSubmissionResult.punished();
                             } else {
                                 ReportManager.SubmissionResult result = reportManager.submitReport(reporterUuid, reporterName, effectiveTargetUuid, targetName, reason.getKey(), reason.getName(), evidenceUrl);
-                                int count = result.getStatus() == ReportManager.SubmissionStatus.SUCCESS ? reportManager.getActiveReportCount(targetName) : 0;
+                                if (InputValidator.isValidPlayerName(result.getReportedName())) {
+                                    confirmedName = result.getReportedName();
+                                }
                                 if (result.getStatus() == ReportManager.SubmissionStatus.SUCCESS && !bypassCooldown) {
                                     cooldowns.put(reporterUuid, System.currentTimeMillis());
                                     cleanupCooldowns();
                                 }
-                                asyncResult = AsyncSubmissionResult.database(result.getStatus(), result.getCaseId(), count);
+                                asyncResult = AsyncSubmissionResult.database(result.getStatus(), result.getCaseId(), result.getReportCount());
                             }
                         }
                     }
@@ -406,12 +417,16 @@ public final class ReportSubmissionListener implements Listener {
                 asyncResult = AsyncSubmissionResult.error();
             }
             AsyncSubmissionResult completedResult = asyncResult;
-            Bukkit.getScheduler().runTask(plugin, () -> finishSubmission(reporterUuid, targetName, completedResult));
+            String completedName = confirmedName;
+            Bukkit.getScheduler().runTask(plugin, () -> finishSubmission(reporterUuid, completedName, completedResult));
         });
     }
 
     private void finishSubmission(UUID reporterUuid, String targetName, AsyncSubmissionResult result) {
         submittingPlayers.remove(reporterUuid);
+        if (result.status == ReportManager.SubmissionStatus.SUCCESS) {
+            notifyModerators(targetName, result.count);
+        }
         Player player = Bukkit.getPlayer(reporterUuid);
         if (player == null || !player.isOnline()) {
             return;
@@ -466,7 +481,6 @@ public final class ReportSubmissionListener implements Listener {
             return;
         }
         send(player, "report-sent", "&aЖалоба на %player% отправлена.", Map.of("%player%", targetName, "%case_id%", String.valueOf(result.caseId)));
-        notifyModerators(targetName, result.count);
         successHandler.onSuccess(player, targetName, result.caseId);
     }
 
@@ -605,6 +619,7 @@ public final class ReportSubmissionListener implements Listener {
         private final int reasonPage;
         private final ReportReason reason;
         private final String previousEvidenceUrl;
+        private final AtomicBoolean queued = new AtomicBoolean();
 
         private PendingEvidenceInput(String targetName, UUID targetUuid, int reasonPage, ReportReason reason, String previousEvidenceUrl) {
             this.targetName = targetName;

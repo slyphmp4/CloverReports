@@ -35,6 +35,14 @@ final class ExportWriterTest {
     }
 
     @Test
+    void neutralizesFormulaPrefixesAfterUnicodeWhitespaceAndControls() {
+        for (String value : List.of("\ttext", "\rtext", "\ntext", "\u00A0=1+1", "\uFEFF@SUM(1)", "\uFF1D1+1", "  -1+1")) {
+            assertEquals("'" + value, CsvLogExportWriter.protectFormula(value));
+        }
+        assertEquals("ordinary text", CsvLogExportWriter.protectFormula("ordinary text"));
+    }
+
+    @Test
     void writesValidEscapedJson() throws Exception {
         ReportLog log = new ReportLog(7, 42L, "Moderator", MODERATOR_UUID, "note", "Player", REPORTED_UUID, "quote \" and newline\n", "slash \\ and tab\t", 123L, "closed", 124L);
         StringWriter output = new StringWriter();

@@ -5,6 +5,7 @@ import com.slyph.cloverreports.models.CasePage;
 import com.slyph.cloverreports.models.HistoryFilter;
 import com.slyph.cloverreports.models.ReportCase;
 import com.slyph.cloverreports.models.ReportLog;
+import com.slyph.cloverreports.utils.ChatUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -73,6 +74,8 @@ final class ReportManagerCaseIntegrationTest {
         assertEquals(ReportManager.SubmissionStatus.SUCCESS, first.getStatus());
         assertEquals(ReportManager.SubmissionStatus.SUCCESS, second.getStatus());
         assertEquals(first.getCaseId(), second.getCaseId());
+        assertEquals(1, first.getReportCount());
+        assertEquals(2, second.getReportCount());
         assertEquals(ReportManager.ModeratorNoteUpdateResult.SUCCESS,
                 firstManager.updateModeratorNote(first.getCaseId(), "Checked evidence", moderatorUuid, "Moderator"));
 
@@ -150,6 +153,54 @@ final class ReportManagerCaseIntegrationTest {
         assertEquals(targetUuid, reportCase.getReportedUuid());
         assertEquals(2, reportCase.getReports().size());
         assertTrue(reportCase.getReports().stream().allMatch(report -> targetUuid.equals(report.getReportedUuid())));
+    }
+
+    @Test
+    void reusedNameDoesNotTransferAnOpenCaseOrAPunishment() {
+        UUID original = UUID.randomUUID();
+        UUID nextOwner = UUID.randomUUID();
+        UUID reporter = UUID.randomUUID();
+        long first = firstManager.submitReport(reporter, "Reporter", original, "SameName", "spam", "Spam", null).getCaseId();
+        var claim = firstManager.claimReview(first, UUID.randomUUID(), "Mod");
+        assertTrue(claim.isAcquired());
+        var next = secondManager.submitReport(reporter, "Reporter", nextOwner, "SameName", "spam", "Spam", null);
+        assertEquals(ReportManager.SubmissionStatus.SUCCESS, next.getStatus());
+        assertNotEquals(first, next.getCaseId());
+        assertEquals(original, firstManager.getCase(first).orElseThrow().getReportedUuid());
+        assertEquals(nextOwner, firstManager.getCase(next.getCaseId()).orElseThrow().getReportedUuid());
+        assertTrue(firstManager.startPunishment(claim.getLease(), "Spam"));
+        assertTrue(firstManager.completePunishment(claim.getLease(), "Spam"));
+        assertTrue(firstManager.hasPunishedReport(original, "SameName"));
+        assertFalse(firstManager.hasPunishedReport(nextOwner, "SameName"));
+    }
+
+    @Test
+    void staleConfirmationCannotPunishARenamedPlayer() {
+        UUID target = UUID.randomUUID();
+        long id = firstManager.submitReport(UUID.randomUUID(), "Reporter", target,
+                "OldName", "spam", "Spam", null).getCaseId();
+        var claim = firstManager.claimReview(id, UUID.randomUUID(), "Mod");
+        var original = firstManager.getCase(id).orElseThrow();
+        secondManager.registerIdentity(target, "NewName");
+        assertFalse(firstManager.startPunishment(claim.getLease(), "Spam", original));
+        var current = firstManager.getCase(id).orElseThrow();
+        assertEquals(ReportManager.STATUS_PENDING, current.getStatus());
+        assertTrue(firstManager.startPunishment(claim.getLease(), "Spam", current));
+        assertTrue(firstManager.cancelPunishment(claim.getLease()));
+    }
+
+    @Test
+    void reportingAnOldAliasDoesNotUndoAPlayerRename() {
+        UUID target = UUID.randomUUID();
+        firstManager.registerIdentity(target, "OldName");
+        firstManager.registerIdentity(target, "NewName");
+        var result = secondManager.submitReport(UUID.randomUUID(), "Reporter",
+                secondManager.resolveKnownPlayerUuid("OldName"), "OldName", "spam", "Spam", null);
+        assertEquals(ReportManager.SubmissionStatus.SUCCESS, result.getStatus());
+        var current = firstManager.getCase(result.getCaseId()).orElseThrow();
+        assertEquals("NewName", result.getReportedName());
+        assertEquals("NewName", current.getReportedName());
+        assertEquals("NewName", current.getReports().getFirst().getReported());
     }
 
     @Test
@@ -267,6 +318,73 @@ final class ReportManagerCaseIntegrationTest {
         assertTrue(secondManager.resolveCase(takeover.getLease(), ReportManager.ACTION_CLOSED, "Done"));
         assertEquals(0, countRows("case_review_leases"));
         assertEquals(ReportManager.STATUS_RESOLVED, firstManager.getCase(caseId).orElseThrow().getStatus());
+    }
+
+    @Test
+    void onlyAnExplicitClearRemovesNotes() {
+        UUID moderator = UUID.randomUUID();
+        long id = firstManager.submitReport(UUID.randomUUID(), "Reporter", UUID.randomUUID(),
+                "Target", "spam", "Spam", null).getCaseId();
+        assertEquals(ReportManager.ModeratorNoteUpdateResult.SUCCESS,
+                firstManager.updateModeratorNote(id, "Keep this", moderator, "Mod"));
+        for (String empty : List.of("", "   ", ChatUtil.escapeUserText("\u00a7a"))) {
+            assertEquals(ReportManager.ModeratorNoteUpdateResult.ERROR,
+                    firstManager.updateModeratorNote(id, empty, moderator, "Mod"));
+        }
+        assertEquals("Keep this", secondManager.getCase(id).orElseThrow().getNotes().getFirst().getNote());
+        assertEquals(ReportManager.ModeratorNoteUpdateResult.SUCCESS,
+                firstManager.updateModeratorNote(id, null, moderator, "Mod"));
+        assertTrue(secondManager.getCase(id).orElseThrow().getNotes().isEmpty());
+    }
+
+    @Test
+    void recoveryIsAtomicAndOnlyResetsStaleProcessingCases() throws Exception {
+        long id = firstManager.submitReport(UUID.randomUUID(), "Reporter", UUID.randomUUID(),
+                "Target", "spam", "Spam", null).getCaseId();
+        var lease = firstManager.claimReview(id, UUID.randomUUID(), "Mod").getLease();
+        assertTrue(firstManager.startPunishment(lease, "Spam"));
+        secondManager.recoverInterruptedPunishments();
+        assertCaseStatus(id, ReportManager.STATUS_PROCESSING);
+
+        try (Connection connection = databaseManager.getConnection(); Statement sql = connection.createStatement()) {
+            sql.executeUpdate("UPDATE report_cases SET updated_at = 1 WHERE id = " + id);
+            sql.execute("CREATE TRIGGER reject_reset BEFORE UPDATE OF status ON reports "
+                    + "BEGIN SELECT RAISE(ABORT, 'simulated report update failure'); END");
+        }
+        secondManager.recoverInterruptedPunishments();
+        assertCaseStatus(id, ReportManager.STATUS_PROCESSING);
+        try (Connection connection = databaseManager.getConnection(); Statement sql = connection.createStatement()) {
+            sql.execute("DROP TRIGGER reject_reset");
+        }
+        secondManager.recoverInterruptedPunishments();
+        assertCaseStatus(id, ReportManager.STATUS_PENDING);
+        assertTrue(firstManager.startPunishment(lease, "Spam"));
+        assertTrue(firstManager.completePunishment(lease, "Spam"));
+        secondManager.recoverInterruptedPunishments();
+        assertCaseStatus(id, ReportManager.STATUS_RESOLVED);
+    }
+
+    private void assertCaseStatus(long id, String expected) {
+        ReportCase current = firstManager.getCase(id).orElseThrow();
+        assertEquals(expected, current.getStatus());
+        assertEquals(expected, current.getReports().getFirst().getStatus());
+    }
+
+    @Test
+    void submissionDuringPunishmentDoesNotWaitForAnotherSqliteConnection() {
+        UUID target = UUID.randomUUID();
+        long id = firstManager.submitReport(UUID.randomUUID(), "Reporter", target,
+                "Target", "spam", "Spam", null).getCaseId();
+        var claim = firstManager.claimReview(id, UUID.randomUUID(), "Mod");
+        assertTrue(firstManager.startPunishment(claim.getLease(), "Spam"));
+        long started = System.nanoTime();
+        var concurrent = secondManager.submitReport(UUID.randomUUID(), "Other", target,
+                "Target", "spam", "Spam", null);
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        assertTrue(elapsed < 2_000L, "Conflict took " + elapsed + " ms");
+        assertEquals(ReportManager.SubmissionStatus.ERROR, concurrent.getStatus());
+        assertTrue(firstManager.cancelPunishment(claim.getLease()));
+        assertEquals(1, firstManager.getCase(id).orElseThrow().getReports().size());
     }
 
     @Test

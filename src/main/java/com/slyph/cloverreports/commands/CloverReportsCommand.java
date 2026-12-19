@@ -124,6 +124,10 @@ public final class CloverReportsCommand implements CommandExecutor {
             return true;
         }
         String storedNote = clear ? null : ChatUtil.escapeUserText(note);
+        if (!clear && storedNote.isBlank()) {
+            sender.sendMessage(Messages.getChatArray("action-error"));
+            return true;
+        }
         UUID moderatorUuid = sender instanceof Player ? ((Player) sender).getUniqueId() : UUID.nameUUIDFromBytes(("console:" + sender.getName()).getBytes(StandardCharsets.UTF_8));
         String moderatorName = sender.getName();
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
@@ -207,6 +211,10 @@ public final class CloverReportsCommand implements CommandExecutor {
     }
 
     private void sendLogs(CommandSender sender, HistoryFilter filter, LogPage page) {
+        if (!sender.hasPermission("cloverreports.logs")) {
+            sender.sendMessage(Messages.getChatArray("no-permission"));
+            return;
+        }
         String player = filter.getPlayer() == null ? "*" : filter.getPlayer();
         List<ReportLog> logs = page.getLogs();
         if (logs.isEmpty()) {

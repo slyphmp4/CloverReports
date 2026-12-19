@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Headless startup test using the published Cardboard 26.3 fork and Fabric API.
+# Headless startup test using pinned Cardboard and Fabric API for each supported version.
 set -Eeuo pipefail
 
-plugin_jar="${1:?Usage: smoke-cardboard.sh <plugin jar>}"
+minecraft_version="${1:?Usage: smoke-cardboard.sh <Minecraft version> <plugin jar>}"
+plugin_jar="${2:?Missing plugin jar}"
 [[ -f "$plugin_jar" ]] || { echo "Missing CloverReports JAR: $plugin_jar" >&2; exit 1; }
 plugin_jar="$(realpath "$plugin_jar")"
 workdir="$(mktemp -d)"
@@ -20,24 +21,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-user_agent="CloverReports-CI/1.4.0 (https://github.com/slyphmp4/CloverReports)"
+user_agent="CloverReports-CI/1.5.0 (https://github.com/slyphmp4/CloverReports)"
 server="$workdir/server"
 mkdir -p "$server/mods" "$server/plugins"
 
-# Official Fabric 26.3 launcher with the loader version required by Cardboard.
-fabric_launcher="https://meta.fabricmc.net/v2/versions/loader/26.3/0.20.1/1.1.2/server/jar"
-curl -fLsS --retry 3 --connect-timeout 15 -H "User-Agent: $user_agent" -o "$server/fabric-server.jar" "$fabric_launcher"
-
-# The user's Cardboard v26.3.0 release includes its published checksum file.
-cardboard_base="https://github.com/slyphmp4/Cardboard/releases/download/v26.3.0"
-curl -fLsS --retry 3 --connect-timeout 15 -o "$server/mods/Cardboard-26.3.0.jar" "$cardboard_base/Cardboard-26.3.0.jar"
-curl -fLsS --retry 3 --connect-timeout 15 -o "$server/mods/SHA256SUMS.txt" "$cardboard_base/SHA256SUMS.txt"
-(cd "$server/mods" && sha256sum --check --strict SHA256SUMS.txt)
-
-# Pin a 26.3 Fabric API release and verify the file against Modrinth's SHA-512.
-fabric_meta_url="https://api.modrinth.com/v2/project/P7dR8mSH/version/0.166.2%2B26.3"
-fabric_meta="$(curl -fLsS --retry 3 --connect-timeout 15 -H "User-Agent: $user_agent" "$fabric_meta_url")"
-fabric_file="$(jq -er '.files | map(select(.primary == true)) | .[0]' <<<"$fabric_meta")"
+case "$minecraft_version" in
+  26.2) loader=0.19.3; api=0.161.0+26.2; bridge=26.2.27; sha=04289962aeeff84201afdf5b5d02e40a89acdff33fc00ccae4f06d6ddd1e938a ;;
+  26.3) loader=0.20.1; api=0.166.2+26.3; bridge=26.3.1; sha=3b9d4fee10978c2317ab3232100ddfaedd913f62d620ed59a11d4e8173ab2b68 ;;
+  26.4) loader=0.20.1; api=0.169.3+26.4; bridge=26.4.1; sha=518486d3156979914e6d65e08733d67fad05c4fbb6cbaf2622fc6ee3667ea8dc ;;
+  *) echo "Unsupported Minecraft version" >&2; exit 2 ;;
+esac
+fabric_launcher="https://meta.fabricmc.net/v2/versions/loader/$minecraft_version/$loader/1.1.2/server/jar"
+curl -fLsS --retry 3 --connect-timeout 15 --max-time 180 -H "User-Agent: $user_agent" -o "$server/fabric-server.jar" "$fabric_launcher"
+cardboard_url="https://github.com/slyphmp4/Cardboard/releases/download/v$bridge/Cardboard-$bridge.jar"
+curl -fLsS --retry 3 --connect-timeout 15 --max-time 180 -o "$server/mods/Cardboard.jar" "$cardboard_url"
+printf '%s  %s\n' "$sha" "$server/mods/Cardboard.jar" | sha256sum --check --strict
+fabric_meta_url="https://api.modrinth.com/v2/project/P7dR8mSH/version?game_versions=%5B%22$minecraft_version%22%5D&loaders=%5B%22fabric%22%5D"
+fabric_meta="$(curl -fLsS --retry 3 --connect-timeout 15 --max-time 180 -H "User-Agent: $user_agent" "$fabric_meta_url")"
+fabric_file="$(jq -ec --arg api "$api" 'first(.[] | select(.version_number == $api) | .files[] | select(.primary))' <<<"$fabric_meta")"
 fabric_url="$(jq -er '.url' <<<"$fabric_file")"
 fabric_sha512="$(jq -er '.hashes.sha512' <<<"$fabric_file")"
 [[ "$fabric_url" == https://cdn.modrinth.com/* ]] || { echo "Unexpected Fabric API download host" >&2; exit 1; }
@@ -46,6 +47,7 @@ curl -fLsS --retry 3 --connect-timeout 15 -H "User-Agent: $user_agent" -o "$serv
 echo "$fabric_sha512  $server/mods/fabric-api.jar" | sha512sum --check --strict
 
 cp "$plugin_jar" "$server/plugins/CloverReports.jar"
+python3 "$(dirname "$0")/smoke_storage.py" seed "$server" "$minecraft_version"
 printf 'eula=true\n' > "$server/eula.txt"
 printf 'online-mode=false\nserver-ip=127.0.0.1\nserver-port=25574\nmax-players=1\n' > "$server/server.properties"
 mkfifo "$server/console.in"
@@ -80,8 +82,9 @@ if grep -Eq '\[CloverReports\] Disabling CloverReports|Error occurred while enab
 fi
 [[ -f "$server/plugins/CloverReports/config.yml" ]] || { echo "Missing Cardboard plugin config" >&2; exit 1; }
 [[ -f "$server/plugins/CloverReports/reports.db" ]] || { echo "Missing Cardboard SQLite database" >&2; exit 1; }
-echo "Cardboard 26.3.0: CloverReports enabled and SQLite initialized."
+echo "Cardboard $bridge: CloverReports enabled and SQLite initialized."
 
+python3 "$(dirname "$0")/smoke_storage.py" check "$server" "$minecraft_version" >&3
 printf 'stop\n' >&3
 for ((i = 0; i < 35; i++)); do
   if ! kill -0 "$server_pid" 2>/dev/null; then

@@ -88,16 +88,25 @@ final class CsvLogExportWriter implements LogExportWriter {
         writer.write('"');
     }
 
-    private static String protectFormula(String value) {
+    static String protectFormula(String value) {
         int index = 0;
-        while (index < value.length() && Character.isWhitespace(value.charAt(index))) {
+        while (index < value.length()) {
+            char leading = value.charAt(index);
+            if (leading == '\t' || leading == '\r' || leading == '\n') {
+                return "'" + value;
+            }
+            if (!Character.isWhitespace(leading) && !Character.isSpaceChar(leading)
+                    && Character.getType(leading) != Character.FORMAT && !Character.isISOControl(leading)) {
+                break;
+            }
             index++;
         }
         if (index >= value.length()) {
             return value;
         }
         char character = value.charAt(index);
-        if (character == '=' || character == '+' || character == '-' || character == '@') {
+        if (character == '=' || character == '+' || character == '-' || character == '@' || character == '\uFF1D' || character == '\uFF0B'
+                || character == '\uFF0D' || character == '\uFF20') {
             return "'" + value;
         }
         return value;

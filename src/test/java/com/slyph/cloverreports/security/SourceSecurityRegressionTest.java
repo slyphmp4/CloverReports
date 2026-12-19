@@ -44,6 +44,16 @@ final class SourceSecurityRegressionTest {
     }
 
     @Test
+    void evidenceChatQueuesOnlyOneTaskPerInputAndRechecksPermissions() throws Exception {
+        String source = Files.readString(Path.of("src/main/java/com/slyph/cloverreports/gui/submission/ReportSubmissionListener.java"));
+        assertTrue(source.contains("input.queued.compareAndSet(false, true)"));
+        int processing = source.indexOf("private void handleEvidenceChat");
+        int permission = source.indexOf("!player.hasPermission(\"cloverreports.report.evidence\")", processing);
+        int validation = source.indexOf("evidenceValidator.validate(message)", processing);
+        assertTrue(processing >= 0 && permission > processing && validation > permission);
+    }
+
+    @Test
     void tabCompletersReadOnlyTheAsynchronousSuggestionSnapshot() throws Exception {
         for (String fileName : List.of("CloverReportsTabCompleter.java", "ViewReportsTabCompleter.java")) {
             String source = Files.readString(Path.of("src/main/java/com/slyph/cloverreports/commands", fileName));
@@ -82,7 +92,7 @@ final class SourceSecurityRegressionTest {
 
         byte[] wrapper = Files.readAllBytes(Path.of("gradle", "wrapper", "gradle-wrapper.jar"));
         String wrapperHash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(wrapper));
-        assertTrue(wrapperHash.equals("7a9ce74cff467ca1bf60a4fcd9f05185acceda4d0f382434d393e17864262c5d"));
+        assertTrue(wrapperHash.equals("621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8"));
 
         String verification = Files.readString(Path.of("gradle", "verification-metadata.xml"));
         assertTrue(verification.contains("<verify-metadata>true</verify-metadata>"));
